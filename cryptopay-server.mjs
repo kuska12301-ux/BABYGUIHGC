@@ -98,11 +98,17 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   try {
     if (req.method === 'GET' && url.pathname === '/health') return send(res, 200, { ok: true });
+    if (req.method === 'GET' && url.pathname === '/miniapp.css') {
+      return send(res, 200, fs.readFileSync(path.join(here, 'miniapp.css'), 'utf8'), 'text/css; charset=utf-8');
+    }
+    if (req.method === 'GET' && url.pathname === '/miniapp.js') {
+      return send(res, 200, fs.readFileSync(path.join(here, 'miniapp.js'), 'utf8'), 'text/javascript; charset=utf-8');
+    }
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/telegram-giveaway-miniapp.html')) {
       const adminId = process.env.ADMIN_ID || '';
       const botUsername = process.env.BOT_USERNAME || 'Baby_Gift_app';
       const bootstrap = '<script>window.BABY_GIFT_ADMIN_ID=' + JSON.stringify(adminId) + ';window.BABY_GIFT_BOT_USERNAME=' + JSON.stringify(botUsername) + ';</script>';
-      const html = fs.readFileSync(htmlPath, 'utf8').replace('<script>', bootstrap + '<script>');
+      const html = fs.readFileSync(htmlPath, 'utf8').replace('<!-- SERVER_BOOTSTRAP -->', bootstrap);
       return send(res, 200, html, 'text/html; charset=utf-8');
     }
     if (req.method === 'POST' && url.pathname === '/api/profile') {
@@ -169,6 +175,7 @@ const server = http.createServer(async (req, res) => {
         note: String(raffle.note || '').slice(0, 240), type: String(raffle.type || 'box').slice(0, 30),
         photo: typeof raffle.photo === 'string' && raffle.photo.length <= 2600000 ? raffle.photo : '',
         deadline: raffle.deadline || '', durationMinutes: Number(raffle.durationMinutes) || 0,
+        resultStyle: raffle.resultStyle === 'avatars' ? 'avatars' : 'tickets',
         createdAt: new Date().toISOString(), published: false, participants: []
       };
       const existing = raffles.findIndex(item => String(item.id) === record.id);
@@ -184,6 +191,19 @@ const server = http.createServer(async (req, res) => {
       else raffles.unshift(record);
       persistRaffles(raffles.slice(0, 200));
       return send(res, 200, { ok: true, raffle: record });
+    }
+    if (req.method === 'DELETE' && url.pathname === '/api/admin/raffles') {
+      const initData = url.searchParams.get('initData') || '';
+      const user = telegramUserFromInitData(initData);
+      const adminId = String(process.env.ADMIN_ID || '');
+      if (!user?.id) return send(res, 401, { error: 'Открой приложение через Telegram.' });
+      if (!adminId || String(user.id) !== adminId) return send(res, 403, { error: 'Только организатор может управлять розыгрышами.' });
+      const raffleId = url.searchParams.get('id') || '';
+      const raffles = readRaffles();
+      const remaining = raffles.filter(item => String(item.id) !== raffleId);
+      if (remaining.length === raffles.length) return send(res, 404, { error: 'Розыгрыш не найден.' });
+      persistRaffles(remaining);
+      return send(res, 200, { ok: true });
     }
     if (url.pathname.startsWith('/api/')) {
       if (!token) return send(res, 503, { error: 'Укажи CRYPTO_PAY_API_TOKEN в файле .env и перезапусти сервер.' });
