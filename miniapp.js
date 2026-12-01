@@ -10,7 +10,7 @@
   const telegramUser = tg?.initDataUnsafe?.user || null;
   const adminId = String(window.BABY_GIFT_ADMIN_ID || '');
   const isAdmin = Boolean(telegramUser?.id && adminId && String(telegramUser.id) === adminId);
-  const state = { raffles: [], loaded: false, loading: false, joining: new Set(), photo: '', toastTimer: 0 };
+  const state = { raffles: [], adminRaffles: [], loaded: false, loading: false, joining: new Set(), photo: '', toastTimer: 0, animatedResults: new Set() };
   const status = $('#status');
 
   function escapeHtml(value) {
@@ -29,7 +29,7 @@
 
   function activeRaffle(raffle, now = Date.now()) {
     const deadline = raffle.deadline ? Date.parse(raffle.deadline) : 0;
-    return !raffle.winner && !raffle.issued && (!deadline || deadline > now);
+    return !raffle.winner && !raffle.completedAt && !raffle.issued && (!deadline || deadline > now);
   }
 
   function showToast(message) {
@@ -96,10 +96,73 @@
     </article>`;
   }
 
+  function resultMarkup(raffle) {
+    const winner = raffle.winner;
+    const id = escapeHtml(raffle.id);
+    const photo = safePhoto(raffle.photo);
+    const participants = Array.isArray(raffle.participants) ? raffle.participants : [];
+    const winnerAvatar = safePhoto(winner?.avatarUrl);
+    const avatar = winnerAvatar ? `<img class="winner-avatar" src="${escapeHtml(winnerAvatar)}" alt="">` : `<span class="winner-avatar winner-initial">${escapeHtml((winner?.name || 'П').slice(0, 1))}</span>`;
+    const prize = photo ? `<img class="result-prize" src="${escapeHtml(photo)}" alt="">` : `<span class="result-prize-fallback">${giftGlyph(raffle.type)}</span>`;
+    if (!winner) return `<article class="result-card result-empty">${prize}<div class="result-copy"><span class="section-label">РОЗЫГРЫШ ЗАВЕРШЁН</span><strong>${escapeHtml(raffle.name || 'Подарок')}</strong><small>Участников не было</small></div></article>`;
+    return `<article class="result-card" data-result="${id}">
+      <div class="result-prize-wrap">${prize}</div>
+      <div class="result-copy"><span class="section-label">ПОБЕДИТЕЛЬ</span><strong>${escapeHtml(raffle.name || 'Подарок')}</strong><small>${escapeHtml(winner.name || 'Пользователь Telegram')} · ${Number(winner.tickets) || 1} бил.</small>
+      <div class="roulette-window" data-roulette="${id}" aria-label="Рулетка участников"><div class="roulette-track"></div></div></div>
+      ${avatar}</article>`;
+  }
+
+  function animateNewResults(results) {
+    results.forEach(raffle => {
+      if (!raffle.winner || !Array.isArray(raffle.participants) || !raffle.participants.length) return;
+      const key = `baby-gift-result-${raffle.id}`;
+      if (state.animatedResults.has(key)) return;
+      const windowEl = document.querySelector(`[data-roulette="${CSS.escape(String(raffle.id))}"]`);
+      const track = windowEl?.querySelector('.roulette-track');
+      if (!track) return;
+      const winnerId = String(raffle.winner.id);
+      try {
+        if (sessionStorage.getItem(key)) {
+          const src = safePhoto(raffle.winner.avatarUrl);
+          track.innerHTML = src ? `<img src="${escapeHtml(src)}" alt="">` : `<span>${escapeHtml((raffle.winner.name || 'П').slice(0, 1))}</span>`;
+          windowEl.classList.add('spinning');
+          state.animatedResults.add(key);
+          return;
+        }
+      } catch {}
+      const pool = [...raffle.participants];
+      const sequence = Array.from({ length: 28 }, (_, i) => pool[(i * 7 + Math.floor(Math.random() * pool.length)) % pool.length]);
+      sequence.push(raffle.participants.find(person => String(person.id) === winnerId) || raffle.winner);
+      track.innerHTML = sequence.map(person => {
+        const src = safePhoto(person.avatarUrl);
+        const initial = escapeHtml((person.name || 'П').slice(0, 1));
+        return src ? `<img src="${escapeHtml(src)}" alt="">` : `<span>${initial}</span>`;
+      }).join('');
+      const winnerIndex = sequence.length - 1;
+      track.style.transition = 'none';
+      track.style.transform = 'translateX(0)';
+      windowEl.classList.add('spinning');
+      requestAnimationFrame(() => {
+        const style = getComputedStyle(track);
+        const slot = (track.firstElementChild?.getBoundingClientRect().width || 34) + (parseFloat(style.columnGap || style.gap) || 8);
+        const center = (windowEl.clientWidth - slot) / 2;
+        track.style.transition = 'transform 4.2s cubic-bezier(.08,.72,.08,1)';
+        track.style.transform = `translateX(${center - winnerIndex * slot}px)`;
+        setTimeout(() => windowEl.classList.remove('spinning'), 4300);
+      });
+      state.animatedResults.add(key);
+      try { sessionStorage.setItem(key, '1'); } catch {}
+    });
+  }
+
   function render() {
     const open = state.raffles.filter(item => activeRaffle(item));
+    const completed = state.raffles.filter(item => item.winner || item.status === 'ended_empty' || item.completedAt);
     $('#raffleCount').textContent = String(open.length);
     $('#raffles').innerHTML = open.map(raffleMarkup).join('');
+    $('#resultsSection').hidden = !completed.length;
+    $('#results').innerHTML = completed.map(resultMarkup).join('');
+    animateNewResults(completed);
     if (open.length) hideStatus();
     else if (state.loaded) setStatus('Новых розыгрышей пока нет. Загляни чуть позже.', 'empty');
     if (isAdmin) renderAdminRaffles();
@@ -114,6 +177,7 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ initData })
       });
       state.raffles = Array.isArray(payload.raffles) ? payload.raffles : [];
+      state.adminRaffles = Array.isArray(payload.adminRaffles) ? payload.adminRaffles : state.adminRaffles;
       state.loaded = true;
       render();
     } catch (error) {
@@ -161,13 +225,24 @@
   }
 
   function renderAdminRaffles() {
-    const list = state.raffles.filter(activeRaffle);
+    const all = state.adminRaffles;
+    const list = all.filter(activeRaffle);
+    const awaiting = all.filter(item => item.winner && !item.issued);
+    const issued = all.filter(item => item.winner && item.issued);
     $('#adminCount').textContent = String(list.length);
-    $('#adminRaffles').innerHTML = list.map(item => {
+    $('#awaitingCount').textContent = String(awaiting.length);
+    $('#issuedCount').textContent = String(issued.length);
+    const raffleItem = item => {
       const photo = safePhoto(item.photo);
       const art = photo ? `<img src="${escapeHtml(photo)}" alt="">` : `<span class="gift-fallback" aria-hidden="true">${giftGlyph(item.type)}</span>`;
-      return `<article class="admin-raffle">${art}<div class="admin-raffle-copy"><strong>${escapeHtml(item.name)}</strong><small>${(item.participants || []).length} участников · ${escapeHtml(timeRemaining(item.deadline))}</small></div><button type="button" class="delete-button" data-delete="${escapeHtml(item.id)}">Удалить</button></article>`;
-    }).join('') || '<div class="status-card" data-kind="empty">Нет активных розыгрышей.</div>';
+      const winner = item.winner ? `<small class="admin-winner">Победитель: ${escapeHtml(item.winner.name)} · ID ${escapeHtml(item.winner.id)}</small>` : '';
+      const deliveryButton = item.winner && !item.issued ? `<button type="button" class="issue-button" data-issue="${escapeHtml(item.id)}">Приз выдан</button>` : '';
+      const reopenButton = item.winner && item.issued ? `<button type="button" class="reopen-button" data-reopen="${escapeHtml(item.id)}">Отменить выдачу</button>` : '';
+      return `<article class="admin-raffle">${art}<div class="admin-raffle-copy"><strong>${escapeHtml(item.name)}</strong><small>${(item.participants || []).length} участников · ${escapeHtml(item.completedAt ? 'Розыгрыш завершён' : timeRemaining(item.deadline))}</small>${winner}</div><div class="admin-raffle-actions">${deliveryButton}${reopenButton}<button type="button" class="delete-button" data-delete="${escapeHtml(item.id)}">Удалить</button></div></article>`;
+    };
+    $('#adminRaffles').innerHTML = list.map(raffleItem).join('') || '<div class="status-card" data-kind="empty">Нет активных розыгрышей.</div>';
+    $('#awaitingRaffles').innerHTML = awaiting.map(raffleItem).join('') || '<div class="status-card" data-kind="empty">Пока нет призов, ожидающих выдачи.</div>';
+    $('#issuedRaffles').innerHTML = issued.map(raffleItem).join('') || '<div class="status-card" data-kind="empty">Выданных призов пока нет.</div>';
   }
 
   function profile() {
@@ -238,8 +313,27 @@
       }
     });
 
-    $('#adminRaffles').addEventListener('click', async event => {
+    const handleAdminRaffleAction = async event => {
+      const issue = event.target.closest('[data-issue]');
+      const reopen = event.target.closest('[data-reopen]');
       const button = event.target.closest('[data-delete]');
+      if (issue || reopen) {
+        const actionButton = issue || reopen;
+        actionButton.disabled = true;
+        try {
+          const payload = await request('/api/admin/raffles/issue', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ initData, raffleId: (issue || reopen).dataset[issue ? 'issue' : 'reopen'], action: issue ? 'issue' : 'reopen' })
+          });
+          state.adminRaffles = state.adminRaffles.map(item => String(item.id) === String(payload.raffle.id) ? payload.raffle : item);
+          renderAdminRaffles();
+          showToast(issue ? 'Приз отмечен как выданный.' : 'Приз снова ожидает выдачи.');
+        } catch (error) {
+          actionButton.disabled = false;
+          showToast(error.message || 'Не удалось обновить выдачу.');
+        }
+        return;
+      }
       if (!button) return;
       const id = button.dataset.delete;
       if (!window.confirm('Удалить этот розыгрыш у всех пользователей?')) return;
@@ -247,13 +341,15 @@
       try {
         await request(`/api/admin/raffles?id=${encodeURIComponent(id)}&initData=${encodeURIComponent(initData)}`, { method: 'DELETE' });
         state.raffles = state.raffles.filter(item => String(item.id) !== String(id));
+        state.adminRaffles = state.adminRaffles.filter(item => String(item.id) !== String(id));
         render();
         showToast('Розыгрыш удалён.');
       } catch (error) {
         button.disabled = false;
         showToast(error.message || 'Не удалось удалить розыгрыш.');
       }
-    });
+    };
+    ['#adminRaffles', '#awaitingRaffles', '#issuedRaffles'].forEach(selector => $(selector).addEventListener('click', handleAdminRaffleAction));
   }
 
   $('#raffles').addEventListener('click', event => {

@@ -38,6 +38,45 @@ function persistRaffles(raffles) {
   fs.writeFileSync(tmp, JSON.stringify({ raffles }), 'utf8');
   fs.renameSync(tmp, raffleFile);
 }
+function finalizeExpiredRaffles() {
+  const raffles = readRaffles();
+  let changed = false;
+  const now = Date.now();
+  for (const raffle of raffles) {
+    const deadline = raffle.deadline ? Date.parse(raffle.deadline) : 0;
+    if (raffle.winner || raffle.completedAt || !deadline || deadline > now) continue;
+    const participants = Array.isArray(raffle.participants) ? raffle.participants : [];
+    const eligible = participants.filter(person => person && person.id != null).map(person => ({
+      person,
+      weight: Math.max(1, Math.min(1_000_000, Math.floor(Number(person.tickets) || 1)))
+    }));
+    const total = eligible.reduce((sum, entry) => sum + entry.weight, 0);
+    let winner = null;
+    if (total > 0) {
+      let ticket = crypto.randomInt(total);
+      for (const entry of eligible) {
+        ticket -= entry.weight;
+        if (ticket < 0) { winner = entry.person; break; }
+      }
+    }
+    raffle.winner = winner ? {
+      id: String(winner.id), name: String(winner.name || 'Пользователь Telegram'),
+      avatarUrl: String(winner.avatarUrl || ''), tickets: Number(winner.tickets) || 1
+    } : null;
+    raffle.completedAt = new Date(now).toISOString();
+    raffle.issued = false;
+    raffle.status = winner ? 'awaiting_issuance' : 'ended_empty';
+    changed = true;
+  }
+  if (changed) persistRaffles(raffles);
+  return raffles;
+}
+try { finalizeExpiredRaffles(); }
+catch (error) { console.error('Initial raffle finalization failed:', error.message); }
+setInterval(() => {
+  try { finalizeExpiredRaffles(); }
+  catch (error) { console.error('Raffle finalization failed:', error.message); }
+}, 5000).unref();
 const token = process.env.CRYPTO_PAY_API_TOKEN || '';
 
 function telegramUserFromInitData(initData) {
@@ -138,12 +177,14 @@ const server = http.createServer(async (req, res) => {
       if (!user?.id) return send(res, 401, { error: 'Открой Mini App через Telegram, чтобы участвовать.' });
       profiles[String(user.id)] = profileFromTelegramUser(user, profiles[String(user.id)]);
       persistProfiles();
-      const raffles = readRaffles();
+      const raffles = finalizeExpiredRaffles();
       if (url.pathname === '/api/raffles/list') {
         // Saving in the organizer panel makes a raffle visible in the Mini App immediately.
         // Channel posting is a separate announcement step handled by /publish in the bot.
-        const visible = raffles.filter(item => !item.winner && !item.issued && (!item.deadline || new Date(item.deadline).getTime() > Date.now()));
-        return send(res, 200, { raffles: visible });
+        const visible = raffles.filter(item => item.winner || item.status === 'ended_empty' || (!item.issued && (!item.deadline || new Date(item.deadline).getTime() > Date.now())));
+        const adminId = String(process.env.ADMIN_ID || '');
+        const adminRaffles = adminId && String(user.id) === adminId ? raffles : undefined;
+        return send(res, 200, { raffles: visible, ...(adminRaffles ? { adminRaffles } : {}) });
       }
       const raffle = raffles.find(item => String(item.id) === String(body.raffleId));
       if (!raffle || raffle.winner || raffle.issued || (raffle.deadline && new Date(raffle.deadline).getTime() <= Date.now())) {
@@ -164,7 +205,7 @@ const server = http.createServer(async (req, res) => {
       const adminId = String(process.env.ADMIN_ID || '');
       if (!user?.id) return send(res, 401, { error: 'Открой Mini App через Telegram.' });
       if (!adminId || String(user.id) !== adminId) return send(res, 403, { error: 'Только организатор может управлять розыгрышами.' });
-      const raffles = readRaffles();
+      const raffles = finalizeExpiredRaffles();
       if (req.method === 'GET') return send(res, 200, { raffles });
       const raffle = body.raffle;
       if (!raffle || !/^[\w-]{1,80}$/.test(String(raffle.id)) || !String(raffle.name || '').trim()) {
@@ -191,6 +232,29 @@ const server = http.createServer(async (req, res) => {
       else raffles.unshift(record);
       persistRaffles(raffles.slice(0, 200));
       return send(res, 200, { ok: true, raffle: record });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/admin/raffles/issue') {
+      const body = await readBody(req);
+      const user = telegramUserFromInitData(body.initData);
+      const adminId = String(process.env.ADMIN_ID || '');
+      if (!user?.id) return send(res, 401, { error: 'Открой Mini App через Telegram.' });
+      if (!adminId || String(user.id) !== adminId) return send(res, 403, { error: 'Только организатор может управлять выдачей.' });
+      const raffles = finalizeExpiredRaffles();
+      const raffle = raffles.find(item => String(item.id) === String(body.raffleId));
+      if (!raffle?.winner) return send(res, 409, { error: 'У этого розыгрыша пока нет победителя.' });
+      if (body.action === 'issue') {
+        raffle.issued = true;
+        raffle.issuedAt = new Date().toISOString();
+        raffle.status = 'issued';
+      } else if (body.action === 'reopen') {
+        raffle.issued = false;
+        raffle.issuedAt = '';
+        raffle.status = 'awaiting_issuance';
+      } else {
+        return send(res, 400, { error: 'Неизвестное действие выдачи.' });
+      }
+      persistRaffles(raffles);
+      return send(res, 200, { ok: true, raffle });
     }
     if (req.method === 'DELETE' && url.pathname === '/api/admin/raffles') {
       const initData = url.searchParams.get('initData') || '';
